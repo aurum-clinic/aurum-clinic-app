@@ -1,0 +1,5 @@
+{
+  "name": "aurum clinic",
+  "description": "Uma proposta de aplicação para gestão de clínicas médicas, incluindo agenda, prontuário eletrônico e financeiro, desenvolvida por um assistente de IA.",
+  "requestFramePermissions": []
+}
