@@ -1,5 +1,8 @@
-
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { GoogleGenAI } from '@google/genai';
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut, User as FirebaseUser } from 'firebase/auth';
+import { collection, getDocs, doc, addDoc, setDoc, deleteDoc, query, orderBy } from 'firebase/firestore';
+import { auth, db } from './firebase'; // Importando do novo arquivo de configuração
 import {
   UserCircleIcon,
   CalendarDaysIcon,
@@ -25,10 +28,21 @@ import {
   XCircleIcon,
 } from './Icons';
 
+// --- GEMINI API INITIALIZATION ---
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY as string });
+
 // --- TYPE DEFINITIONS ---
 type View = 'dashboard' | 'agenda' | 'pacientes' | 'financeiro' | 'fluxo_caixa' | 'relatorios' | 'atividades';
 type AccountId = 'caixa_fisico' | 'banco';
 type User = 'Thales' | 'Dra. Amanda';
+
+// --- FIREBASE USER MAPPING ---
+// Mapeia os nomes de usuário para e-mails para autenticação com o Firebase.
+// VOCÊ DEVE CRIAR ESSES USUÁRIOS NO PAINEL DO FIREBASE AUTHENTICATION.
+const USER_EMAIL_MAP: Record<User, string> = {
+  'Thales': 'thales@aurum.clinic',
+  'Dra. Amanda': 'amanda@aurum.clinic'
+};
 
 interface Professional {
   id: number;
@@ -45,18 +59,33 @@ interface Service {
   defaultProductCost: number;
 }
 
+interface PatientDocument {
+    id: number;
+    name: string;
+    date: string;
+}
+
 interface Patient {
-  id: number;
+  id: string; // ID do Firestore será uma string
   name: string;
   email: string;
   phone: string;
-  allergies: string[];
-  chronicConditions: string[];
-  currentMedications: string[];
+  anamnesis: {
+    preExistingConditions: string;
+    currentMedications: string;
+    previousSurgeries: string;
+    allergies: string;
+    sleepQuality: string;
+    diet: string;
+    waterIntake: string;
+    physicalActivity: string;
+    exams: string;
+  };
   medicalHistoryNotes: string;
   customFields: { id: number; label: string; value: string; }[];
-  documents?: { id: number; name: string; date: string; }[];
+  documents?: PatientDocument[];
 }
+
 
 interface PaymentDetails {
   serviceId: number;
@@ -76,7 +105,7 @@ interface PaymentDetails {
 interface Appointment {
   id: number;
   time: string;
-  patientId: number;
+  patientId: string; // Alterado para string para corresponder ao ID do paciente no Firestore
   patientName: string;
   paymentStatus: 'Pendente' | 'Pago' | 'Faltou';
   professionalId?: number;
@@ -99,7 +128,7 @@ interface Transaction {
 interface ActivityLog {
     id: number;
     timestamp: Date;
-    user: User;
+    user: string; // Alterado para string para armazenar o email/nome do Firebase User
     action: string;
 }
 
@@ -116,17 +145,10 @@ interface Categories {
 }
 
 // --- MOCK DATA (Initial State) ---
-const initialAppointments: Appointment[] = [
-    { id: 1, time: '09:00', patientId: 1, patientName: 'João da Silva', paymentStatus: 'Pendente', professionalId: 1, roomId: 1 },
-    { id: 2, time: '10:00', patientId: 2, patientName: 'Maria Oliveira', paymentStatus: 'Pendente', professionalId: 2, roomId: 2 },
-    { id: 3, time: '11:00', patientId: 3, patientName: 'Carlos Pereira', paymentStatus: 'Pendente', professionalId: 1, roomId: 3 },
-];
-
-const initialPatients: Patient[] = [
-    { id: 1, name: 'João da Silva', email: 'joao.silva@email.com', phone: '+595981123456', allergies: ['Penicilina'], chronicConditions: ['Hipertensão'], currentMedications: ['Losartana 50mg'], medicalHistoryNotes: 'Cirurgia de apêndice em 2015.', customFields: [], documents: [] },
-    { id: 2, name: 'Maria Oliveira', email: 'maria.oliveira@email.com', phone: '+595981654321', allergies: [], chronicConditions: ['Diabetes Tipo 2'], currentMedications: ['Metformina 850mg'], medicalHistoryNotes: '', customFields: [{ id: 1, label: 'Tipo Sanguíneo', value: 'O+' }], documents: [{ id: 1, name: 'Consentimento - Laser', date: '2023-10-26' }] },
-    { id: 3, name: 'Carlos Pereira', email: 'carlos.pereira@email.com', phone: '+595981789012', allergies: ['Iodo'], chronicConditions: [], currentMedications: [], medicalHistoryNotes: 'Pai com histórico de doença cardíaca.', customFields: [], documents: [] },
-];
+// Os dados dos pacientes agora virão do Firestore.
+// Outros dados permanecem em memória por enquanto.
+const initialAppointments: Appointment[] = [];
+const initialPatients: Patient[] = [];
 
 const initialProfessionals: Professional[] = [
     { id: 1, name: 'Dra. Amanda', commissionModel: 'percentage', commissionValue: 70 },
@@ -155,30 +177,6 @@ const initialFinancialSettings: FinancialSettings = {
     exchangeRateUSD: 7500,
 };
 
-// --- CUSTOM HOOK for LocalStorage Persistence ---
-function usePersistentState<T>(key: string, initialState: T): [T, React.Dispatch<React.SetStateAction<T>>] {
-    const [state, setState] = useState<T>(() => {
-        try {
-            const storedValue = localStorage.getItem(key);
-            return storedValue ? JSON.parse(storedValue) : initialState;
-        } catch (error) {
-            console.error(`Error reading localStorage key “${key}”:`, error);
-            return initialState;
-        }
-    });
-
-    useEffect(() => {
-        try {
-            localStorage.setItem(key, JSON.stringify(state));
-        } catch (error) {
-            console.error(`Error setting localStorage key “${key}”:`, error);
-        }
-    }, [key, state]);
-
-    return [state, setState];
-}
-
-
 // --- HELPER FUNCTIONS ---
 const formatCurrency = (value: number, currency: 'PYG' | 'BRL' | 'USD' = 'PYG') => {
     switch (currency) {
@@ -195,20 +193,19 @@ const formatCurrency = (value: number, currency: 'PYG' | 'BRL' | 'USD' = 'PYG') 
 const inputStyles = "mt-1 block w-full p-2 border border-slate-300 rounded-md shadow-sm focus:ring-teal-500 focus:border-teal-500 text-slate-900 bg-white";
 const formLabelStyles = "block text-sm font-medium text-slate-700";
 const buttonStyles = {
-  primary: "bg-teal-500 hover:bg-teal-600 text-white font-bold py-2 px-4 rounded-lg transition-colors",
-  secondary: "bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold py-2 px-4 rounded-lg transition-colors",
+  primary: "bg-teal-500 hover:bg-teal-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:bg-slate-400 disabled:cursor-not-allowed",
+  secondary: "bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold py-2 px-4 rounded-lg transition-colors disabled:bg-slate-300 disabled:cursor-not-allowed",
   danger: "bg-red-500 hover:bg-red-600 text-white font-bold py-2 px-4 rounded-lg transition-colors",
 };
 
 // --- GENERIC COMPONENTS ---
-// Fix: Made children prop optional to resolve strange TS errors.
 const Modal = ({ children, onClose, title }: { children?: React.ReactNode, onClose: () => void, title: string }) => (
     <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex justify-center items-center">
-        <div className="bg-white rounded-lg shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col">
+        <div className="bg-white rounded-lg shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col">
             <header className="flex justify-between items-center p-4 border-b">
-                <h2 className="text-xl font-bold">{title}</h2>
+                <h2 className="text-xl font-bold text-slate-800">{title}</h2>
                 <button onClick={onClose} className="p-1 rounded-full hover:bg-slate-200">
-                    <XMarkIcon className="w-6 h-6" />
+                    <XMarkIcon className="w-6 h-6 text-slate-600" />
                 </button>
             </header>
             <main className="p-6 overflow-y-auto">
@@ -218,28 +215,84 @@ const Modal = ({ children, onClose, title }: { children?: React.ReactNode, onClo
     </div>
 );
 
+const AnamnesisField = ({ label, value, isEditing, onChange, name }: { label: string, value: string, isEditing: boolean, onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void, name: string }) => (
+    <div>
+        <label htmlFor={name} className="block text-sm font-medium text-slate-700">{label}</label>
+        {isEditing ? (
+            <textarea id={name} name={name} value={value} onChange={onChange} className={inputStyles + " min-h-[60px]"} />
+        ) : (
+            <p className="mt-1 whitespace-pre-wrap bg-slate-50 p-3 rounded-md min-h-[40px] text-slate-800">{value || <span className="text-slate-400">Não informado</span>}</p>
+        )}
+    </div>
+);
+
 // --- MAIN APP COMPONENT ---
 function App() {
-    const [isAuthenticated, setIsAuthenticated] = usePersistentState('aurum_auth', false);
-    const [isUserSelection, setIsUserSelection] = useState(false);
-    const [activeUser, setActiveUser] = usePersistentState<User | null>('aurum_user', null);
-    const [currentView, setCurrentView] = useState<View>('dashboard');
+    const [isAuthenticated, setIsAuthenticated] = useState(false);
+    const [activeUser, setActiveUser] = useState<FirebaseUser | null>(null);
+    const [isAuthLoading, setIsAuthLoading] = useState(true);
     
-    const [appointments, setAppointments] = usePersistentState<Appointment[]>('aurum_appointments', initialAppointments);
-    const [patients, setPatients] = usePersistentState<Patient[]>('aurum_patients', initialPatients);
-    const [professionals, setProfessionals] = usePersistentState<Professional[]>('aurum_professionals', initialProfessionals);
-    const [services, setServices] = usePersistentState<Service[]>('aurum_services', initialServices);
-    const [transactions, setTransactions] = usePersistentState<Transaction[]>('aurum_transactions', initialTransactions);
-    const [categories, setCategories] = usePersistentState<Categories>('aurum_categories', initialCategories);
-    const [activityLog, setActivityLog] = usePersistentState<ActivityLog[]>('aurum_activitylog', []);
-    const [financialSettings, setFinancialSettings] = usePersistentState<FinancialSettings>('aurum_financialsettings', initialFinancialSettings);
+    const [isUserSelection, setIsUserSelection] = useState(false);
+    const [currentView, setCurrentView] = useState<View>('dashboard');
+    const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
+    const [userAttemptingLogin, setUserAttemptingLogin] = useState<User | null>(null);
+    const [loginError, setLoginError] = useState('');
+    
+    // Dados migrados para o Firestore
+    const [patients, setPatients] = useState<Patient[]>(initialPatients);
+    const [isLoadingPatients, setIsLoadingPatients] = useState(true);
+
+    // Dados que permanecem em memória (anteriormente em usePersistentState)
+    const [appointments, setAppointments] = useState<Appointment[]>(initialAppointments);
+    const [professionals, setProfessionals] = useState<Professional[]>(initialProfessionals);
+    const [services, setServices] = useState<Service[]>(initialServices);
+    const [transactions, setTransactions] = useState<Transaction[]>(initialTransactions);
+    const [categories, setCategories] = useState<Categories>(initialCategories);
+    const [activityLog, setActivityLog] = useState<ActivityLog[]>([]);
+    const [financialSettings, setFinancialSettings] = useState<FinancialSettings>(initialFinancialSettings);
+
+    // Gerencia o estado de autenticação com o Firebase
+    useEffect(() => {
+        const unsubscribe = onAuthStateChanged(auth, user => {
+            setActiveUser(user);
+            setIsAuthenticated(!!user);
+            setIsAuthLoading(false);
+            if (!user) {
+                // Se deslogado, volta para a tela inicial
+                setIsUserSelection(false);
+            }
+        });
+        return () => unsubscribe();
+    }, []);
+
+    // Busca os pacientes do Firestore quando o usuário está autenticado
+    useEffect(() => {
+        if (isAuthenticated) {
+            const fetchPatients = async () => {
+                setIsLoadingPatients(true);
+                try {
+                    const patientsCollection = collection(db, 'patients');
+                    const patientsQuery = query(patientsCollection, orderBy('name'));
+                    const querySnapshot = await getDocs(patientsQuery);
+                    const patientsList = querySnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Patient));
+                    setPatients(patientsList);
+                } catch (error) {
+                    console.error("Erro ao buscar pacientes: ", error);
+                } finally {
+                    setIsLoadingPatients(false);
+                }
+            };
+            fetchPatients();
+        }
+    }, [isAuthenticated]);
+
 
     const addActivity = useCallback((action: string) => {
-        if (!activeUser) return;
+        if (!activeUser?.email) return;
         const newActivity: ActivityLog = {
             id: Date.now(),
-            timestamp: new new Date(),
-            user: activeUser,
+            timestamp: new Date(),
+            user: activeUser.email,
             action,
         };
         setActivityLog(prev => [newActivity, ...prev]);
@@ -252,26 +305,64 @@ function App() {
     };
 
     const handleUserSelect = (user: User) => {
-        setActiveUser(user);
-        setIsUserSelection(false);
-        setIsAuthenticated(true);
-        addActivity(`Fez login no sistema.`);
+        setUserAttemptingLogin(user);
+        setIsPasswordModalOpen(true);
+        setLoginError('');
+    };
+    
+    const handlePasswordSubmit = async (password: string) => {
+        if (!userAttemptingLogin) return;
+
+        const email = USER_EMAIL_MAP[userAttemptingLogin];
+        try {
+            await signInWithEmailAndPassword(auth, email, password);
+            // onAuthStateChanged irá lidar com a atualização do estado
+            addActivity('Fez login no sistema.');
+            setIsPasswordModalOpen(false);
+            setUserAttemptingLogin(null);
+        } catch (error) {
+            console.error(error);
+            setLoginError('Senha incorreta ou erro de conexão. Tente novamente.');
+        }
     };
 
-    const handleLogout = () => {
-        addActivity(`Fez logout do sistema.`);
-        setActiveUser(null);
-        setIsAuthenticated(false);
+    const handleLogout = async () => {
+        try {
+            addActivity(`Fez logout.`);
+            await signOut(auth);
+            // onAuthStateChanged irá lidar com a atualização do estado
+        } catch (error) {
+            console.error("Erro ao fazer logout: ", error);
+        }
     };
+    
+    if (isAuthLoading) {
+        return <div className="flex items-center justify-center h-screen bg-slate-900 text-white">Carregando...</div>;
+    }
 
     if (!isAuthenticated) {
         if(isUserSelection) {
-            return <UserSelectionScreen onSelect={handleUserSelect} />;
+            return (
+                 <>
+                    <UserSelectionScreen onSelect={handleUserSelect} />
+                    {isPasswordModalOpen && userAttemptingLogin && (
+                        <PasswordModal
+                            user={userAttemptingLogin}
+                            onClose={() => {
+                                setIsPasswordModalOpen(false);
+                                setUserAttemptingLogin(null);
+                                setLoginError('');
+                            }}
+                            onSubmit={handlePasswordSubmit}
+                            error={loginError}
+                        />
+                    )}
+                </>
+            );
         }
         return <LoginScreen onLogin={handleLogin} />;
     }
     
-    // Fix: Made children prop optional to resolve strange TS errors.
     const MainLayout = ({ children }: { children?: React.ReactNode }) => (
         <div className="flex h-screen bg-slate-100 text-slate-800">
             <Sidebar currentView={currentView} setCurrentView={setCurrentView} />
@@ -288,7 +379,7 @@ function App() {
         switch (currentView) {
             case 'dashboard': return <DashboardView appointments={appointments} transactions={transactions} logs={activityLog} setCurrentView={setCurrentView} />;
             case 'agenda': return <AgendaView appointments={appointments} setAppointments={setAppointments} patients={patients} professionals={professionals} services={services} addActivity={addActivity} financialSettings={financialSettings} setTransactions={setTransactions} />;
-            case 'pacientes': return <PatientsView patients={patients} setPatients={setPatients} addActivity={addActivity} />;
+            case 'pacientes': return <PatientsView patients={patients} setPatients={setPatients} addActivity={addActivity} isLoading={isLoadingPatients} />;
             case 'financeiro': return <FinancialConfigView professionals={professionals} setProfessionals={setProfessionals} services={services} setServices={setServices} settings={financialSettings} setSettings={setFinancialSettings} categories={categories} setCategories={setCategories} addActivity={addActivity}/>;
             case 'fluxo_caixa': return <CashFlowView transactions={transactions} setTransactions={setTransactions} categories={categories} addActivity={addActivity} />;
             case 'relatorios': return <ReportsView transactions={transactions} appointments={appointments} professionals={professionals} patients={patients} services={services}/>;
@@ -301,6 +392,52 @@ function App() {
 }
 
 // --- SCREENS AND MAJOR COMPONENTS ---
+
+const PasswordModal = ({ user, onClose, onSubmit, error }: { user: User, onClose: () => void, onSubmit: (password: string) => void, error: string }) => {
+    const [password, setPassword] = useState('');
+
+    const handleSubmit = (e: React.FormEvent) => {
+        e.preventDefault();
+        onSubmit(password);
+    };
+
+    return (
+        <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center">
+            <div className="bg-slate-800 rounded-lg shadow-xl w-full max-w-sm">
+                <form onSubmit={handleSubmit} className="p-8 space-y-6 text-white">
+                    <div className="text-center">
+                       <UserCircleIcon className="w-16 h-16 mx-auto text-slate-400 mb-2" />
+                       <h2 className="text-xl font-bold">Login para {user}</h2>
+                       <p className="text-slate-400">Digite sua senha para continuar.</p>
+                    </div>
+                    <div>
+                        <label htmlFor="password" className="block text-sm font-medium text-slate-300 sr-only">Senha</label>
+                        <input
+                            id="password"
+                            type="password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            className="mt-1 block w-full p-3 border border-slate-600 rounded-md shadow-sm focus:ring-teal-500 focus:border-teal-500 text-slate-900 bg-slate-200"
+                            placeholder="Senha"
+                            required
+                            autoFocus
+                        />
+                    </div>
+                    {error && <p className="text-red-400 text-sm text-center">{error}</p>}
+                    <div className="flex items-center justify-between gap-4 pt-2">
+                        <button type="button" onClick={onClose} className={buttonStyles.secondary + " w-full"}>
+                            Voltar
+                        </button>
+                        <button type="submit" className={buttonStyles.primary + " w-full"}>
+                            Entrar
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    );
+};
+
 
 const LoginScreen = ({ onLogin }: { onLogin: (type: 'clinic' | 'personal') => void }) => (
     <div className="flex items-center justify-center h-screen bg-slate-900">
@@ -369,12 +506,12 @@ const Sidebar = ({ currentView, setCurrentView }: { currentView: View, setCurren
     );
 };
 
-const Header = ({ activeUser, onLogout, currentView }: { activeUser: User | null, onLogout: () => void, currentView: View }) => {
+const Header = ({ activeUser, onLogout, currentView }: { activeUser: FirebaseUser | null, onLogout: () => void, currentView: View }) => {
     const viewTitles: Record<View, string> = {
         dashboard: 'Dashboard',
         agenda: 'Agenda do Dia',
         pacientes: 'Cadastro de Pacientes',
-        financeiro: 'Configurações Financeiras',
+        financeiro: 'Configurações',
         fluxo_caixa: 'Fluxo de Caixa',
         relatorios: 'Relatórios Gerenciais',
         atividades: 'Log de Atividades',
@@ -384,7 +521,7 @@ const Header = ({ activeUser, onLogout, currentView }: { activeUser: User | null
         <header className="bg-white shadow-md p-4 flex justify-between items-center z-10">
             <h1 className="text-xl font-semibold capitalize">{viewTitles[currentView]}</h1>
             <div className="flex items-center">
-                <span className="mr-4">Olá, <span className="font-bold">{activeUser}</span></span>
+                <span className="mr-4">Olá, <span className="font-bold">{activeUser?.email}</span></span>
                 <button onClick={onLogout} className="bg-slate-600 hover:bg-slate-700 text-white font-bold py-2 px-4 rounded-lg">Sair</button>
             </div>
         </header>
@@ -430,7 +567,7 @@ const DashboardView = ({ appointments, transactions, logs, setCurrentView }: { a
 }
 
 // --- PACIENTES VIEW ---
-const PatientsView = ({ patients, setPatients, addActivity }: { patients: Patient[], setPatients: React.Dispatch<React.SetStateAction<Patient[]>>, addActivity: (action: string) => void }) => {
+const PatientsView = ({ patients, setPatients, addActivity, isLoading }: { patients: Patient[], setPatients: React.Dispatch<React.SetStateAction<Patient[]>>, addActivity: (action: string) => void, isLoading: boolean }) => {
     const [isFormModalOpen, setIsFormModalOpen] = useState(false);
     const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
     const [selectedPatient, setSelectedPatient] = useState<Patient | null>(null);
@@ -451,23 +588,55 @@ const PatientsView = ({ patients, setPatients, addActivity }: { patients: Patien
         setIsRecordModalOpen(true);
     };
 
-    const handleDeletePatient = (patientId: number) => {
+    const handleDeletePatient = async (patientId: string) => {
         if(window.confirm("Tem certeza que deseja excluir este paciente?")) {
-            setPatients(prev => prev.filter(p => p.id !== patientId));
-            addActivity(`Excluiu o paciente ID ${patientId}.`);
+            try {
+                await deleteDoc(doc(db, "patients", patientId));
+                setPatients(prev => prev.filter(p => p.id !== patientId));
+                addActivity(`Excluiu o paciente ID ${patientId}.`);
+            } catch (error) {
+                console.error("Erro ao excluir paciente: ", error);
+                alert("Ocorreu um erro ao excluir o paciente.");
+            }
         }
     };
 
-    const handleSavePatient = (patient: Patient) => {
-        if (patient.id) {
-            setPatients(prev => prev.map(p => p.id === patient.id ? patient : p));
-            addActivity(`Editou o paciente ${patient.name}.`);
-        } else {
-            const newPatient = { ...patient, id: Date.now() };
-            setPatients(prev => [...prev, newPatient]);
-            addActivity(`Adicionou o paciente ${newPatient.name}.`);
+    const handleSavePatient = async (patientData: Omit<Patient, 'id'>) => {
+        try {
+            if (selectedPatient?.id) { // Editando
+                const patientRef = doc(db, "patients", selectedPatient.id);
+                await setDoc(patientRef, patientData, { merge: true });
+                const updatedPatient = { ...patientData, id: selectedPatient.id };
+                setPatients(prev => prev.map(p => p.id === selectedPatient.id ? updatedPatient : p));
+                addActivity(`Editou os dados de ${patientData.name}.`);
+            } else { // Adicionando
+                const docRef = await addDoc(collection(db, "patients"), patientData);
+                const newPatient = { ...patientData, id: docRef.id };
+                setPatients(prev => [...prev, newPatient].sort((a,b) => a.name.localeCompare(b.name)));
+                addActivity(`Adicionou o paciente ${newPatient.name}.`);
+            }
+            setIsFormModalOpen(false);
+            setSelectedPatient(null);
+        } catch(error) {
+            console.error("Erro ao salvar paciente: ", error);
+            alert("Ocorreu um erro ao salvar o paciente.");
         }
-        setIsFormModalOpen(false);
+    };
+    
+    const handleSavePatientRecord = async (updatedPatient: Patient) => {
+        try {
+            const patientRef = doc(db, "patients", updatedPatient.id);
+            // Excluindo o 'id' do objeto a ser salvo para não duplicar no documento
+            const { id, ...patientData } = updatedPatient;
+            await setDoc(patientRef, patientData, { merge: true });
+
+            setPatients(prev => prev.map(p => p.id === updatedPatient.id ? updatedPatient : p));
+            addActivity(`Atualizou o prontuário de ${updatedPatient.name}.`);
+            setIsRecordModalOpen(false);
+        } catch(error) {
+            console.error("Erro ao salvar prontuário: ", error);
+            alert("Ocorreu um erro ao salvar o prontuário.");
+        }
     };
 
     const filteredPatients = patients.filter(p => p.name.toLowerCase().includes(searchTerm.toLowerCase()));
@@ -489,28 +658,32 @@ const PatientsView = ({ patients, setPatients, addActivity }: { patients: Patien
             </div>
             
             <div className="bg-white shadow-md rounded-lg overflow-hidden">
-                <table className="min-w-full divide-y divide-slate-200">
-                    <thead className="bg-slate-50">
-                        <tr>
-                            <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Nome</th>
-                            <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Contato</th>
-                            <th className="px-6 py-3 text-center text-xs font-medium text-slate-500 uppercase tracking-wider">Ações</th>
-                        </tr>
-                    </thead>
-                    <tbody className="bg-white divide-y divide-slate-200">
-                        {filteredPatients.map(patient => (
-                            <tr key={patient.id}>
-                                <td className="px-6 py-4 whitespace-nowrap">{patient.name}</td>
-                                <td className="px-6 py-4 whitespace-nowrap">{patient.phone}</td>
-                                <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-center">
-                                    <button onClick={() => handleViewRecord(patient)} className="text-blue-600 hover:text-blue-900 mr-4">Prontuário</button>
-                                    <button onClick={() => handleEditPatient(patient)} className="text-teal-600 hover:text-teal-900 mr-4">Editar</button>
-                                    <button onClick={() => handleDeletePatient(patient.id)} className="text-red-600 hover:text-red-900">Excluir</button>
-                                </td>
+                 {isLoading ? (
+                    <div className="text-center p-10">Carregando pacientes...</div>
+                 ) : (
+                    <table className="min-w-full divide-y divide-slate-200">
+                        <thead className="bg-slate-50">
+                            <tr>
+                                <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Nome</th>
+                                <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Contato</th>
+                                <th className="px-6 py-3 text-center text-xs font-medium text-slate-500 uppercase tracking-wider">Ações</th>
                             </tr>
-                        ))}
-                    </tbody>
-                </table>
+                        </thead>
+                        <tbody className="bg-white divide-y divide-slate-200">
+                            {filteredPatients.map(patient => (
+                                <tr key={patient.id}>
+                                    <td className="px-6 py-4 whitespace-nowrap">{patient.name}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap">{patient.phone}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-center">
+                                        <button onClick={() => handleViewRecord(patient)} className="text-blue-600 hover:text-blue-900 mr-4">Prontuário</button>
+                                        <button onClick={() => handleEditPatient(patient)} className="text-teal-600 hover:text-teal-900 mr-4">Editar</button>
+                                        <button onClick={() => handleDeletePatient(patient.id)} className="text-red-600 hover:text-red-900">Excluir</button>
+                                    </td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                 )}
             </div>
 
             {isFormModalOpen && (
@@ -524,17 +697,22 @@ const PatientsView = ({ patients, setPatients, addActivity }: { patients: Patien
                 <PatientRecordModal
                     patient={selectedPatient}
                     onClose={() => setIsRecordModalOpen(false)}
+                    onSave={handleSavePatientRecord}
                 />
             )}
         </div>
     );
 };
 
-const PatientFormModal = ({ patient, onClose, onSave }: { patient: Patient | null, onClose: () => void, onSave: (patient: Patient) => void }) => {
-    const [formData, setFormData] = useState<Omit<Patient, 'id'> & { id?: number }>(
-        patient || {
-            name: '', email: '', phone: '', allergies: [], chronicConditions: [],
-            currentMedications: [], medicalHistoryNotes: '', customFields: [], documents: []
+const PatientFormModal = ({ patient, onClose, onSave }: { patient: Patient | null, onClose: () => void, onSave: (patient: Omit<Patient, 'id'>) => void }) => {
+    const [formData, setFormData] = useState(
+        patient ? { ...patient } : {
+            name: '', email: '', phone: '',
+            anamnesis: {
+                preExistingConditions: '', currentMedications: '', previousSurgeries: '', allergies: '',
+                sleepQuality: '', diet: '', waterIntake: '', physicalActivity: '', exams: ''
+            },
+            medicalHistoryNotes: '', customFields: [], documents: []
         }
     );
 
@@ -545,7 +723,8 @@ const PatientFormModal = ({ patient, onClose, onSave }: { patient: Patient | nul
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        onSave(formData as Patient);
+        const { id, ...patientData } = formData; // Remove o 'id' antes de salvar
+        onSave(patientData);
     };
     
     return (
@@ -576,47 +755,285 @@ const PatientFormModal = ({ patient, onClose, onSave }: { patient: Patient | nul
     );
 };
 
-const PatientRecordModal = ({ patient, onClose }: { patient: Patient, onClose: () => void }) => {
+const PatientRecordModal = ({ patient, onClose, onSave }: { patient: Patient, onClose: () => void, onSave: (p: Patient) => void }) => {
+    const [isEditing, setIsEditing] = useState(false);
+    const [formData, setFormData] = useState<Patient>(patient);
+    const [summary, setSummary] = useState('');
+    const [isSummarizing, setIsSummarizing] = useState(false);
+    const fileInputRef = useRef<HTMLInputElement>(null);
+
+    const handleAnamnesisChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+        const { name, value } = e.target;
+        setFormData(prev => ({
+            ...prev,
+            anamnesis: { ...prev.anamnesis, [name as keyof Patient['anamnesis']]: value }
+        }));
+    };
+
+    const handleNotesChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+        setFormData(prev => ({...prev, medicalHistoryNotes: e.target.value}));
+    }
+    
+    const handleCustomFieldChange = (index: number, field: 'label' | 'value', value: string) => {
+        const updatedFields = [...formData.customFields];
+        updatedFields[index] = {...updatedFields[index], [field]: value};
+        setFormData(prev => ({...prev, customFields: updatedFields}));
+    };
+    
+    const addCustomField = () => {
+        setFormData(prev => ({...prev, customFields: [...prev.customFields, {id: Date.now(), label: '', value: ''}]}));
+    };
+
+    const removeCustomField = (id: number) => {
+        setFormData(prev => ({...prev, customFields: prev.customFields.filter(f => f.id !== id)}));
+    }
+
+    const handleSaveClick = () => {
+        onSave(formData);
+        setIsEditing(false);
+    };
+
+    const handleCancelEdit = () => {
+        setFormData(patient); // Revert changes
+        setIsEditing(false);
+    };
+
+    const handleAttachClick = () => {
+        fileInputRef.current?.click();
+    };
+
+    const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        if (e.target.files && e.target.files[0]) {
+            const file = e.target.files[0];
+            const newDocument: PatientDocument = {
+                id: Date.now(),
+                name: file.name,
+                date: new Date().toISOString().split('T')[0],
+            };
+            setFormData(prev => ({
+                ...prev,
+                documents: [...(prev.documents || []), newDocument],
+            }));
+        }
+    };
+
+    const handleGenerateSummary = async () => {
+        setIsSummarizing(true);
+        setSummary('');
+        try {
+            const patientData = `
+                Ficha de Anamnese do Paciente: ${formData.name}
+                - Patologias pré-existentes: ${formData.anamnesis.preExistingConditions || 'N/A'}
+                - Medicamentos em uso: ${formData.anamnesis.currentMedications || 'N/A'}
+                - Cirurgias prévias: ${formData.anamnesis.previousSurgeries || 'N/A'}
+                - Alergias: ${formData.anamnesis.allergies || 'N/A'}
+                - Qualidade do sono: ${formData.anamnesis.sleepQuality || 'N/A'}
+                - Alimentação: ${formData.anamnesis.diet || 'N/A'}
+                - Ingestão de água: ${formData.anamnesis.waterIntake || 'N/A'}
+                - Atividade física: ${formData.anamnesis.physicalActivity || 'N/A'}
+                - Exames: ${formData.anamnesis.exams || 'N/A'}
+                
+                Histórico e Anotações Gerais:
+                ${formData.medicalHistoryNotes || 'Nenhuma anotação.'}
+                
+                Campos Personalizados:
+                ${formData.customFields.map(f => `- ${f.label}: ${f.value}`).join('\n') || 'Nenhum.'}
+            `;
+
+            const prompt = `Você é um assistente médico. Analise a seguinte ficha de anamnese e gere um resumo conciso e informativo em um único parágrafo, destacando os pontos mais críticos para um profissional de saúde. Use uma linguagem clara e direta. Ficha: \n\n${patientData}`;
+            
+            const response = await ai.models.generateContent({
+              model: 'gemini-2.5-flash',
+              contents: prompt,
+            });
+
+            setSummary(response.text);
+
+        } catch (error) {
+            console.error("Error generating summary:", error);
+            setSummary("Ocorreu um erro ao gerar o resumo. Verifique a chave de API e a conexão.");
+        } finally {
+            setIsSummarizing(false);
+        }
+    };
+    
+    const anamnesisFields: { name: keyof Patient['anamnesis']; label: string }[] = [
+        { name: 'preExistingConditions', label: '1 - Patologias pré-existentes' },
+        { name: 'currentMedications', label: '2 - Medicamentos em uso' },
+        { name: 'previousSurgeries', label: '3 - Cirurgias prévias' },
+        { name: 'allergies', label: '4 - Alergias' },
+        { name: 'sleepQuality', label: '5 - Qualidade do sono' },
+        { name: 'diet', label: '6 - Alimentação' },
+        { name: 'waterIntake', label: '7 - Ingestão de água' },
+        { name: 'physicalActivity', label: '8 - Atividade física' },
+        { name: 'exams', label: '9 - Exames' }
+    ];
+
     return (
         <Modal onClose={onClose} title={`Prontuário de ${patient.name}`}>
             <div className="space-y-6">
-                {/* Informações Básicas */}
+                 {(isSummarizing || summary) && (
+                    <div>
+                        <h3 className="text-lg font-semibold border-b pb-2 mb-3 text-slate-800 flex items-center">
+                            <SparklesIcon className="w-5 h-5 mr-2 text-teal-500" />
+                            Resumo com IA
+                        </h3>
+                        <div className="bg-teal-50 p-4 rounded-lg">
+                            {isSummarizing ? (
+                                <p className="text-teal-800 animate-pulse">Gerando resumo...</p>
+                            ) : (
+                                <p className="text-slate-800 whitespace-pre-wrap">{summary}</p>
+                            )}
+                        </div>
+                    </div>
+                 )}
                 <div>
-                    <h3 className="text-lg font-semibold border-b pb-2 mb-2">Informações de Contato</h3>
+                    <h3 className="text-lg font-semibold border-b pb-2 mb-3 text-slate-800">Informações de Contato</h3>
                     <p><strong>Telefone:</strong> {patient.phone}</p>
                     <p><strong>Email:</strong> {patient.email}</p>
                 </div>
-                {/* Anamnese */}
                 <div>
-                    <h3 className="text-lg font-semibold border-b pb-2 mb-2">Anamnese</h3>
-                    <p><strong>Alergias:</strong> {patient.allergies.join(', ') || 'Nenhuma informada'}</p>
-                    <p><strong>Condições Crônicas:</strong> {patient.chronicConditions.join(', ') || 'Nenhuma informada'}</p>
-                    <p><strong>Medicamentos Atuais:</strong> {patient.currentMedications.join(', ') || 'Nenhum informado'}</p>
+                    <h3 className="text-lg font-semibold border-b pb-2 mb-3 text-slate-800">Anamnese</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+{/* FIX: Removed the key from the component and wrapped it in a div with the key to avoid a misleading TypeScript error. */}
+                        {anamnesisFields.map(field => (
+                            <div key={field.name}>
+                                <AnamnesisField 
+                                    label={field.label}
+                                    name={field.name}
+                                    value={formData.anamnesis[field.name]}
+                                    isEditing={isEditing}
+                                    onChange={handleAnamnesisChange}
+                                />
+                            </div>
+                        ))}
+                    </div>
                 </div>
-                 {/* Histórico */}
                  <div>
-                    <h3 className="text-lg font-semibold border-b pb-2 mb-2">Histórico e Anotações</h3>
-                    <p className="whitespace-pre-wrap bg-slate-50 p-3 rounded-md">{patient.medicalHistoryNotes || 'Nenhuma anotação.'}</p>
+                    <h3 className="text-lg font-semibold border-b pb-2 mb-3 text-slate-800">Histórico e Anotações Gerais</h3>
+                    {isEditing ? (
+                         <textarea name="medicalHistoryNotes" value={formData.medicalHistoryNotes} onChange={handleNotesChange} className={inputStyles} rows={3}></textarea>
+                    ) : (
+                         <p className="whitespace-pre-wrap bg-slate-50 p-3 rounded-md min-h-[40px] text-slate-800">{formData.medicalHistoryNotes || <span className="text-slate-400">Nenhuma anotação.</span>}</p>
+                    )}
                 </div>
-                {/* Documentos */}
                 <div>
-                    <h3 className="text-lg font-semibold border-b pb-2 mb-2">Documentos</h3>
-                    {patient.documents && patient.documents.length > 0 ? (
-                        <ul className="list-disc list-inside">
-                            {patient.documents.map(doc => <li key={doc.id}>{doc.name} - {doc.date}</li>)}
+                    <h3 className="text-lg font-semibold border-b pb-2 mb-3 text-slate-800">Campos Personalizados</h3>
+                     {isEditing ? (
+                        <div className="space-y-3">
+                            {formData.customFields.map((field, index) => (
+                                <div key={field.id} className="flex items-center gap-2 p-2 bg-slate-50 rounded">
+                                    <input type="text" placeholder="Rótulo" value={field.label} onChange={(e) => handleCustomFieldChange(index, 'label', e.target.value)} className={inputStyles + " mt-0 flex-1"}/>
+                                    <input type="text" placeholder="Valor" value={field.value} onChange={(e) => handleCustomFieldChange(index, 'value', e.target.value)} className={inputStyles + " mt-0 flex-1"}/>
+                                    <button onClick={() => removeCustomField(field.id)} className="p-2 text-red-500 hover:text-red-700"><TrashIcon className="w-5 h-5"/></button>
+                                </div>
+                            ))}
+                            <button onClick={addCustomField} className={buttonStyles.secondary + " text-sm"}><PlusIcon className="w-4 h-4 inline mr-1"/>Adicionar Campo</button>
+                        </div>
+                    ) : (
+                         formData.customFields.length > 0 ? (
+                            <div className="space-y-1">
+                                {formData.customFields.map(field => (
+                                    <p key={field.id}><strong>{field.label}:</strong> {field.value}</p>
+                                ))}
+                            </div>
+                        ) : <p className="text-slate-400">Nenhum campo personalizado.</p>
+                    )}
+                </div>
+                <div>
+                    <h3 className="text-lg font-semibold border-b pb-2 mb-2 text-slate-800">Documentos</h3>
+                    {formData.documents && formData.documents.length > 0 ? (
+                        <ul className="list-disc list-inside space-y-1">
+                            {formData.documents.map(doc => <li key={doc.id} className="text-sm">{doc.name} - <span className="text-slate-500">{new Date(doc.date).toLocaleDateString('pt-BR', {timeZone: 'UTC'})}</span></li>)}
                         </ul>
-                    ) : <p>Nenhum documento anexado.</p>}
-                     <button className={buttonStyles.secondary + " mt-2"}>
+                    ) : <p className="text-slate-400">Nenhum documento anexado.</p>}
+                     <input type="file" ref={fileInputRef} onChange={handleFileChange} className="hidden" />
+                     <button onClick={handleAttachClick} disabled={!isEditing} className={buttonStyles.secondary + " mt-3"}>
                         <DocumentPlusIcon className="w-5 h-5 inline mr-2" /> Anexar
                      </button>
                 </div>
             </div>
+             <footer className="flex justify-between items-center p-4 border-t mt-6 -mx-6 -mb-6 bg-slate-50 rounded-b-lg">
+                <div>
+                     <button onClick={handleGenerateSummary} disabled={isSummarizing} className={buttonStyles.secondary + " ml-2"}>
+                        <SparklesIcon className="w-5 h-5 inline mr-2" />
+                        {isSummarizing ? "Gerando..." : "Gerar Resumo com IA"}
+                    </button>
+                </div>
+                <div>
+                {!isEditing ? (
+                    <>
+                        <button onClick={onClose} className={buttonStyles.secondary}>Fechar</button>
+                        <button onClick={() => setIsEditing(true)} className={buttonStyles.primary + " ml-2"}>
+                            <PencilIcon className="w-5 h-5 inline mr-2"/>
+                            Editar Prontuário
+                        </button>
+                    </>
+                ) : (
+                    <>
+                        <button onClick={handleCancelEdit} className={buttonStyles.secondary}>Cancelar</button>
+                        <button onClick={handleSaveClick} className={buttonStyles.primary + " ml-2"}>
+                            <CheckCircleIcon className="w-5 h-5 inline mr-2" />
+                            Salvar Alterações
+                        </button>
+                    </>
+                )}
+                </div>
+            </footer>
         </Modal>
     );
 };
 
-
 // --- AGENDA VIEW ---
+const NewAppointmentModal = ({ onClose, onSave, patients, professionals }: { 
+    onClose: () => void, 
+    onSave: (data: { time: string, patientId: string, professionalId: number }) => void, 
+    patients: Patient[], 
+    professionals: Professional[] 
+}) => {
+    const [time, setTime] = useState('');
+    const [patientId, setPatientId] = useState('');
+    const [professionalId, setProfessionalId] = useState('');
+
+    const handleSubmit = (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!time || !patientId || !professionalId) {
+            alert('Por favor, preencha todos os campos.');
+            return;
+        }
+        onSave({ time, patientId: patientId, professionalId: parseInt(professionalId) });
+    };
+
+    return (
+        <Modal onClose={onClose} title="Novo Agendamento">
+            <form onSubmit={handleSubmit} className="space-y-4">
+                <div>
+                    <label className={formLabelStyles}>Horário</label>
+                    <input type="time" value={time} onChange={e => setTime(e.target.value)} className={inputStyles} required />
+                </div>
+                <div>
+                    <label className={formLabelStyles}>Paciente</label>
+                    <select value={patientId} onChange={e => setPatientId(e.target.value)} className={inputStyles} required>
+                        <option value="">Selecione...</option>
+                        {patients.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                </div>
+                <div>
+                    <label className={formLabelStyles}>Profissional</label>
+                    <select value={professionalId} onChange={e => setProfessionalId(e.target.value)} className={inputStyles} required>
+                        <option value="">Selecione...</option>
+                        {professionals.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                </div>
+                <div className="flex justify-end pt-4">
+                    <button type="button" onClick={onClose} className={buttonStyles.secondary + " mr-2"}>Cancelar</button>
+                    <button type="submit" className={buttonStyles.primary}>Agendar</button>
+                </div>
+            </form>
+        </Modal>
+    );
+};
+
 const AgendaView = ({ appointments, setAppointments, patients, professionals, services, addActivity, financialSettings, setTransactions }: { 
     appointments: Appointment[], 
     setAppointments: React.Dispatch<React.SetStateAction<Appointment[]>>,
@@ -628,6 +1045,7 @@ const AgendaView = ({ appointments, setAppointments, patients, professionals, se
     setTransactions: React.Dispatch<React.SetStateAction<Transaction[]>>
 }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
+    const [isNewAppointmentModalOpen, setIsNewAppointmentModalOpen] = useState(false);
     const [selectedAppointment, setSelectedAppointment] = useState<Appointment | null>(null);
 
     const handleManage = (apt: Appointment) => {
@@ -640,10 +1058,29 @@ const AgendaView = ({ appointments, setAppointments, patients, professionals, se
         addActivity(`Atualizou o agendamento de ${updatedAppointment.patientName}`);
         setIsModalOpen(false);
     };
+    
+    const handleAddNewAppointment = (newAppointmentData: { time: string, patientId: string, professionalId: number }) => {
+        const patientName = patients.find(p => p.id === newAppointmentData.patientId)?.name || 'Desconhecido';
+        const newAppointment: Appointment = {
+            ...newAppointmentData,
+            id: Date.now(),
+            patientName,
+            paymentStatus: 'Pendente',
+        };
+        setAppointments(prev => [...prev, newAppointment].sort((a,b) => a.time.localeCompare(b.time)));
+        addActivity(`Agendou para ${newAppointment.patientName} às ${newAppointment.time}.`);
+        setIsNewAppointmentModalOpen(false);
+    };
 
     return (
         <div className="bg-white p-6 rounded-lg shadow">
-            <h2 className="text-2xl font-bold mb-4">Agenda do Dia</h2>
+            <div className="flex justify-between items-center mb-4">
+                <h2 className="text-2xl font-bold">Agenda do Dia</h2>
+                <button onClick={() => setIsNewAppointmentModalOpen(true)} className={buttonStyles.primary}>
+                    <PlusIcon className="w-5 h-5 inline mr-2" />
+                    Adicionar Agendamento
+                </button>
+            </div>
             <div className="divide-y divide-slate-200">
                 {appointments.map((apt) => (
                     <div key={apt.id} className="py-4 flex items-center justify-between">
@@ -669,6 +1106,14 @@ const AgendaView = ({ appointments, setAppointments, patients, professionals, se
                     setTransactions={setTransactions}
                     addActivity={addActivity}
                 />
+             )}
+             {isNewAppointmentModalOpen && (
+                 <NewAppointmentModal 
+                    onClose={() => setIsNewAppointmentModalOpen(false)}
+                    onSave={handleAddNewAppointment}
+                    patients={patients}
+                    professionals={professionals}
+                 />
              )}
         </div>
     );
@@ -719,7 +1164,6 @@ const AppointmentModal = ({ appointment, onClose, onSave, professionals, service
             <div className="space-y-4">
                 <div>
                     <label className={formLabelStyles}>Status</label>
-                    {/* Fix: Replaced `any` with a specific type for better type safety. */}
                     <select value={status} onChange={e => setStatus(e.target.value as 'Pendente' | 'Pago' | 'Faltou')} className={inputStyles}>
                         <option>Pendente</option>
                         <option>Pago</option>
@@ -774,16 +1218,16 @@ const CashFlowView = ({ transactions, setTransactions, categories, addActivity }
                             <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Data</th>
                             <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Descrição</th>
                             <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Categoria</th>
-                            <th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider">Valor</th>
+                            <th className="px-6 py-3 text-right text-xs font-medium text-slate-500 uppercase tracking-wider">Valor</th>
                         </tr>
                     </thead>
                     <tbody className="bg-white divide-y divide-slate-200">
                         {transactions.map(t => (
                             <tr key={t.id}>
-                                <td className="px-6 py-4 whitespace-nowrap">{new Date(t.date).toLocaleDateString('pt-BR', {timeZone: 'UTC'})}</td>
-                                <td className="px-6 py-4 whitespace-nowrap">{t.description}</td>
-                                <td className="px-6 py-4 whitespace-nowrap">{t.category}</td>
-                                <td className={`px-6 py-4 whitespace-nowrap font-semibold ${t.type === 'receita' ? 'text-green-600' : 'text-red-600'}`}>
+                                <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-600">{new Date(t.date).toLocaleDateString('pt-BR', {timeZone: 'UTC'})}</td>
+                                <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-slate-900">{t.description}</td>
+                                <td className="px-6 py-4 whitespace-nowrap text-sm text-slate-600">{t.category}</td>
+                                <td className={`px-6 py-4 whitespace-nowrap text-sm text-right font-semibold ${t.type === 'receita' ? 'text-green-600' : 'text-red-600'}`}>
                                     {t.type === 'receita' ? '+' : '-'} {formatCurrency(t.amount)}
                                 </td>
                             </tr>
@@ -826,7 +1270,7 @@ const TransactionModal = ({ onClose, onSave, categories }: { onClose: () => void
                 </div>
                  <div>
                     <label className={formLabelStyles}>Valor (PYG)</label>
-                    <input type="number" value={amount} onChange={e => setAmount(Number(e.target.value))} className={inputStyles} required />
+                    <input type="number" value={amount} onChange={e => setAmount(parseFloat(e.target.value) || 0)} className={inputStyles} required />
                 </div>
                 <div>
                     <label className={formLabelStyles}>Categoria</label>
@@ -855,8 +1299,69 @@ const TransactionModal = ({ onClose, onSave, categories }: { onClose: () => void
     );
 };
 
+
 // --- CONFIGURAÇÕES FINANCEIRAS VIEW ---
-const FinancialConfigView = ({ professionals, setProfessionals, services, setServices, settings, setSettings, categories, setCategories, addActivity }: {
+const ServiceFormModal = ({ service, onSave, onClose }: { service: Service | null, onSave: (s: Service) => void, onClose: () => void }) => {
+    const [formData, setFormData] = useState(service || { name: '', price: 0, defaultSupplyCost: 0, defaultProductCost: 0 });
+
+    const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const { name, value, type } = e.target;
+        if (name === 'price' || name === 'defaultSupplyCost' || name === 'defaultProductCost') {
+            setFormData(prev => ({ ...prev, [name]: parseFloat(value) || 0 }));
+        } else {
+            setFormData(prev => ({ ...prev, [name]: value }));
+        }
+    }
+
+    const handleSubmit = (e: React.FormEvent) => {
+        e.preventDefault();
+        onSave(formData as Service);
+    }
+    
+    return (
+        <Modal onClose={onClose} title={service ? "Editar Serviço" : "Novo Serviço"}>
+            <form onSubmit={handleSubmit} className="space-y-4">
+                <div><label className={formLabelStyles}>Nome</label><input name="name" value={formData.name} onChange={handleChange} className={inputStyles} required /></div>
+                <div><label className={formLabelStyles}>Preço (PYG)</label><input name="price" type="number" value={formData.price} onChange={handleChange} className={inputStyles} required /></div>
+                <div><label className={formLabelStyles}>Custo de Insumos (PYG)</label><input name="defaultSupplyCost" type="number" value={formData.defaultSupplyCost} onChange={handleChange} className={inputStyles} /></div>
+                <div><label className={formLabelStyles}>Custo de Produtos (PYG)</label><input name="defaultProductCost" type="number" value={formData.defaultProductCost} onChange={handleChange} className={inputStyles} /></div>
+                <div className="flex justify-end pt-4"><button type="button" onClick={onClose} className={buttonStyles.secondary + " mr-2"}>Cancelar</button><button type="submit" className={buttonStyles.primary}>Salvar</button></div>
+            </form>
+        </Modal>
+    );
+};
+
+const ProfessionalFormModal = ({ professional, onSave, onClose }: { professional: Professional | null, onSave: (p: Professional) => void, onClose: () => void }) => {
+    const [formData, setFormData] = useState(professional || { name: '', commissionModel: 'percentage', commissionValue: 0 });
+    
+    const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+        const { name, value, type } = e.target;
+        setFormData(prev => ({ ...prev, [name]: name === 'commissionValue' ? parseFloat(value) || 0 : value }));
+    }
+
+    const handleSubmit = (e: React.FormEvent) => {
+        e.preventDefault();
+        onSave(formData as Professional);
+    }
+    
+    return (
+        <Modal onClose={onClose} title={professional ? "Editar Profissional" : "Novo Profissional"}>
+            <form onSubmit={handleSubmit} className="space-y-4">
+                <div><label className={formLabelStyles}>Nome</label><input name="name" value={formData.name} onChange={handleChange} className={inputStyles} required /></div>
+                <div><label className={formLabelStyles}>Modelo de Comissão</label>
+                    <select name="commissionModel" value={formData.commissionModel} onChange={handleChange} className={inputStyles}>
+                        <option value="percentage">Porcentagem (%)</option>
+                        <option value="fixed_commission">Valor Fixo (PYG)</option>
+                    </select>
+                </div>
+                <div><label className={formLabelStyles}>Valor da Comissão</label><input name="commissionValue" type="number" value={formData.commissionValue} onChange={handleChange} className={inputStyles} required /></div>
+                <div className="flex justify-end pt-4"><button type="button" onClick={onClose} className={buttonStyles.secondary + " mr-2"}>Cancelar</button><button type="submit" className={buttonStyles.primary}>Salvar</button></div>
+            </form>
+        </Modal>
+    );
+};
+
+const FinancialConfigView = ({ professionals, setProfessionals, services, setServices, addActivity }: {
     professionals: Professional[],
     setProfessionals: React.Dispatch<React.SetStateAction<Professional[]>>,
     services: Service[],
@@ -868,16 +1373,53 @@ const FinancialConfigView = ({ professionals, setProfessionals, services, setSer
     addActivity: (action: string) => void
 }) => {
     const [currentTab, setCurrentTab] = useState('professionals');
+    const [isProfModalOpen, setIsProfModalOpen] = useState(false);
+    const [selectedProf, setSelectedProf] = useState<Professional | null>(null);
+    const [isSvcModalOpen, setIsSvcModalOpen] = useState(false);
+    const [selectedSvc, setSelectedSvc] = useState<Service | null>(null);
     
-    // Simplified handlers for demonstration
-    const handleSaveSettings = (newSettings: FinancialSettings) => {
-        setSettings(newSettings);
-        addActivity('Atualizou as configurações financeiras.');
-        alert('Configurações salvas!');
+    const handleSaveProfessional = (prof: Professional) => {
+        if(prof.id) {
+            setProfessionals(prev => prev.map(p => p.id === prof.id ? prof : p));
+            addActivity(`Editou o profissional ${prof.name}.`);
+        } else {
+            const newProf = {...prof, id: Date.now()};
+            setProfessionals(prev => [...prev, newProf]);
+            addActivity(`Adicionou o profissional ${newProf.name}.`);
+        }
+        setIsProfModalOpen(false);
+    }
+
+    const handleSaveService = (svc: Partial<Service>) => {
+        if(svc.id) {
+            setServices(prev => prev.map(s => s.id === svc.id ? (svc as Service) : s));
+            addActivity(`Editou o serviço ${svc.name}.`);
+        } else {
+            const newSvc = {...svc, id: Date.now()};
+            setServices(prev => [...prev, newSvc as Service]);
+            addActivity(`Adicionou o serviço ${newSvc.name}.`);
+        }
+        setIsSvcModalOpen(false);
+    }
+
+    const handleDeleteProfessional = (id: number) => {
+        if (window.confirm('Tem certeza?')) {
+            setProfessionals(p => p.filter(prof => prof.id !== id));
+            addActivity(`Removeu o profissional ID ${id}.`);
+        }
+    }
+    
+    const handleDeleteService = (id: number) => {
+        if (window.confirm('Tem certeza?')) {
+            setServices(s => s.filter(svc => svc.id !== id));
+            addActivity(`Removeu o serviço ID ${id}.`);
+        }
     }
 
     return (
         <div className="bg-white p-6 rounded-lg shadow">
+            {isProfModalOpen && <ProfessionalFormModal professional={selectedProf} onClose={() => setIsProfModalOpen(false)} onSave={handleSaveProfessional} />}
+            {isSvcModalOpen && <ServiceFormModal service={selectedSvc} onClose={() => setIsSvcModalOpen(false)} onSave={handleSaveService as (s: Service) => void} />}
             <div className="border-b border-slate-200 mb-4">
                 <nav className="-mb-px flex space-x-8" aria-label="Tabs">
                     <button onClick={() => setCurrentTab('professionals')} className={`${currentTab === 'professionals' ? 'border-teal-500 text-teal-600' : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'} whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm`}>
@@ -886,11 +1428,45 @@ const FinancialConfigView = ({ professionals, setProfessionals, services, setSer
                     <button onClick={() => setCurrentTab('services')} className={`${currentTab === 'services' ? 'border-teal-500 text-teal-600' : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'} whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm`}>
                         Serviços
                     </button>
-                    {/* Other tabs can be added here */}
                 </nav>
             </div>
-            {currentTab === 'professionals' && <div>List of Professionals Here...</div>}
-            {currentTab === 'services' && <div>List of Services Here...</div>}
+            {currentTab === 'professionals' && (
+                <div>
+                    <div className="flex justify-end mb-4"><button onClick={() => {setSelectedProf(null); setIsProfModalOpen(true)}} className={buttonStyles.primary}><PlusIcon className="w-5 h-5 inline mr-2" />Novo Profissional</button></div>
+                    <table className="min-w-full divide-y divide-slate-200">
+                        <thead className="bg-slate-50"><tr><th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase">Nome</th><th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase">Comissão</th><th className="px-6 py-3 text-center text-xs font-medium text-slate-500 uppercase">Ações</th></tr></thead>
+                        <tbody className="bg-white divide-y divide-slate-200">
+                            {professionals.map(p => <tr key={p.id}>
+                                <td className="px-6 py-4">{p.name}</td>
+{/* FIX: Removed redundant 'as number' cast. The type is already number. */}
+                                <td className="px-6 py-4">{p.commissionModel === 'percentage' ? `${p.commissionValue}%` : formatCurrency(p.commissionValue)}</td>
+                                <td className="px-6 py-4 text-center">
+                                    <button onClick={() => {setSelectedProf(p); setIsProfModalOpen(true)}} className="text-teal-600 hover:text-teal-900 mr-4">Editar</button>
+                                    <button onClick={() => handleDeleteProfessional(p.id)} className="text-red-600 hover:text-red-900">Excluir</button>
+                                </td>
+                            </tr>)}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+            {currentTab === 'services' && (
+                 <div>
+                    <div className="flex justify-end mb-4"><button onClick={() => {setSelectedSvc(null); setIsSvcModalOpen(true)}} className={buttonStyles.primary}><PlusIcon className="w-5 h-5 inline mr-2" />Novo Serviço</button></div>
+                    <table className="min-w-full divide-y divide-slate-200">
+                        <thead className="bg-slate-50"><tr><th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase">Nome</th><th className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase">Preço</th><th className="px-6 py-3 text-center text-xs font-medium text-slate-500 uppercase">Ações</th></tr></thead>
+                        <tbody className="bg-white divide-y divide-slate-200">
+                            {services.map(s => <tr key={s.id}>
+                                <td className="px-6 py-4">{s.name}</td>
+                                <td className="px-6 py-4">{formatCurrency(s.price)}</td>
+                                <td className="px-6 py-4 text-center">
+                                    <button onClick={() => {setSelectedSvc(s); setIsSvcModalOpen(true)}} className="text-teal-600 hover:text-teal-900 mr-4">Editar</button>
+                                    <button onClick={() => handleDeleteService(s.id)} className="text-red-600 hover:text-red-900">Excluir</button>
+                                </td>
+                            </tr>)}
+                        </tbody>
+                    </table>
+                </div>
+            )}
         </div>
     );
 }
